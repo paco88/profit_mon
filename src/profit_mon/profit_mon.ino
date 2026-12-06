@@ -3,6 +3,7 @@
 #include <WebServer.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <HTTPClient.h>
 #include "ESP32-HUB75-MatrixPanel-I2S-DMA.h"
 #include "Tiny4x6.h"
 
@@ -11,6 +12,18 @@
 // --------------------------------------------------
 const char* WIFI_SSID = "FRITZ!Box 7530 CX";
 const char* WIFI_PASS = "your wifi password";
+
+// --------------------------------------------------
+// WEATHER (Open-Meteo, free, no API key)
+// --------------------------------------------------
+// Set location to London. Find coordinates e.g. on https://www.latlong.net/
+const float WEATHER_LATITUDE = 51.5074;
+const float WEATHER_LONGITUDE = -0.1278;
+
+const int WEATHER_SCREEN = 0;                                   // Screen dedicated to weather
+const unsigned long WEATHER_UPDATE_INTERVAL_MS = 10 * 60 * 1000; // Refresh every 10 min
+const unsigned long WEATHER_RETRY_INTERVAL_MS = 60 * 1000;       // Retry after failure
+const unsigned long WEATHER_STALE_INTERVAL_MS = 30 * 60 * 1000;  // Mark stale after 30 min
 
 // --------------------------------------------------
 // PANEL + BUTTON
@@ -258,6 +271,355 @@ void drawChartOnDisplay(int base, int len, Bar* bars) {
 }
 
 // --------------------------------------------------
+// WEATHER
+// --------------------------------------------------
+struct WeatherData {
+  bool valid = false;
+  float temperature = 0;   // °C
+  int humidity = 0;        // %
+  int code = 0;            // WMO weather code
+  bool isDay = true;
+  unsigned long updatedMs = 0;
+};
+
+WeatherData weather;
+unsigned long lastWeatherAttemptMs = 0;
+bool weatherAttempted = false;
+bool lastWeatherFetchOk = false;
+bool isWeatherStale = false;
+
+// This panel has green and blue swapped (see renderCurrentScreen), so swap here too.
+uint16_t panelColor(uint8_t r, uint8_t g, uint8_t b) {
+  return dma_display->color565(r, b, g);
+}
+
+bool fetchWeather() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Weather: WiFi not connected");
+    return false;
+  }
+
+  char url[200];
+  snprintf(url, sizeof(url),
+    "http://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+    "&current=temperature_2m,relative_humidity_2m,weather_code,is_day",
+    WEATHER_LATITUDE, WEATHER_LONGITUDE);
+
+  HTTPClient http;
+  http.setConnectTimeout(5000);
+  http.setTimeout(5000);
+
+  if (!http.begin(url)) {
+    Serial.println("Weather: http.begin failed");
+    return false;
+  }
+
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    Serial.printf("Weather: HTTP error %d\n", code);
+    http.end();
+    return false;
+  }
+
+  String body = http.getString();
+  http.end();
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, body);
+  if (err) {
+    Serial.printf("Weather: JSON parse failed: %s\n", err.c_str());
+    return false;
+  }
+
+  JsonObject cur = doc["current"];
+  if (cur.isNull() || !cur["temperature_2m"].is<float>()) {
+    Serial.println("Weather: missing 'current' data");
+    return false;
+  }
+
+  weather.temperature = cur["temperature_2m"];
+  weather.humidity = cur["relative_humidity_2m"] | 0;
+  weather.code = cur["weather_code"] | 0;
+  weather.isDay = (cur["is_day"] | 1) == 1;
+  weather.valid = true;
+  weather.updatedMs = millis();
+
+  Serial.printf("Weather: %.1fC, %d%%, code %d\n", weather.temperature, weather.humidity, weather.code);
+  return true;
+}
+
+void handleWeatherUpdate() {
+  unsigned long interval = lastWeatherFetchOk ? WEATHER_UPDATE_INTERVAL_MS : WEATHER_RETRY_INTERVAL_MS;
+
+  if (!weatherAttempted || millis() - lastWeatherAttemptMs > interval) {
+    weatherAttempted = true;
+    lastWeatherAttemptMs = millis();
+    lastWeatherFetchOk = fetchWeather();
+    if (lastWeatherFetchOk && currentScreen == WEATHER_SCREEN) {
+      renderRequested = true;
+    }
+  }
+
+  unsigned long now = millis();
+
+  bool stale = !weather.valid || (now - weather.updatedMs > WEATHER_STALE_INTERVAL_MS);
+  if (stale != isWeatherStale) {
+    isWeatherStale = stale;
+    if (currentScreen == WEATHER_SCREEN) renderRequested = true;
+  }
+}
+
+const char* weatherLabel(int code) {
+  switch (code) {
+    case 0:  return "Clear";
+    case 1:  return "Mostly clr";
+    case 2:  return "Part cloud";
+    case 3:  return "Overcast";
+    case 45: case 48: return "Fog";
+    case 51: case 53: case 55: case 56: case 57: return "Drizzle";
+    case 61: case 63: case 65: return "Rain";
+    case 66: case 67: return "Frz rain";
+    case 71: case 73: case 75: case 77: return "Snow";
+    case 80: case 81: case 82: return "Showers";
+    case 85: case 86: return "Snow shwr";
+    case 95: return "Thunder";
+    case 96: case 99: return "T-storm";
+    default: return "?";
+  }
+}
+
+// ---- Colour helpers ----
+uint16_t lerpColor(uint8_t r1, uint8_t g1, uint8_t b1, uint8_t r2, uint8_t g2, uint8_t b2, float t) {
+  if (t < 0) t = 0;
+  if (t > 1) t = 1;
+  return panelColor(r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t);
+}
+
+// Hue 0..359 -> fully saturated colour
+uint16_t hueColor(int hue) {
+  hue %= 360;
+  int sector = hue / 60;
+  uint8_t x = (hue % 60) * 255 / 60;
+  switch (sector) {
+    case 0:  return panelColor(255, x, 0);
+    case 1:  return panelColor(255 - x, 255, 0);
+    case 2:  return panelColor(0, 255, x);
+    case 3:  return panelColor(0, 255 - x, 255);
+    case 4:  return panelColor(x, 0, 255);
+    default: return panelColor(255, 0, 255 - x);
+  }
+}
+
+void drawRainbowText(int x, int y, const char* text, int hueStart, int hueStep) {
+  char ch[2] = {0, 0};
+  for (int i = 0; text[i]; i++) {
+    ch[0] = text[i];
+    drawTextOnDisplay(x + i * 6, y, ch, 1, hueColor(hueStart + i * hueStep));
+  }
+}
+
+// Smooth scale: blue (cold) -> cyan -> green -> yellow -> orange -> red (hot)
+uint16_t temperatureColor(float t) {
+  struct Stop { float t; uint8_t r, g, b; };
+  static const Stop stops[] = {
+    {-10,  90,  90, 255},
+    {  0,   0, 200, 255},
+    { 10,   0, 255, 120},
+    { 18, 255, 230,   0},
+    { 25, 255, 120,   0},
+    { 32, 255,   0,   0},
+  };
+  const int n = sizeof(stops) / sizeof(stops[0]);
+  if (t <= stops[0].t) return panelColor(stops[0].r, stops[0].g, stops[0].b);
+  for (int i = 1; i < n; i++) {
+    if (t <= stops[i].t) {
+      const Stop &a = stops[i - 1], &b = stops[i];
+      return lerpColor(a.r, a.g, a.b, b.r, b.g, b.b, (t - a.t) / (b.t - a.t));
+    }
+  }
+  return panelColor(stops[n - 1].r, stops[n - 1].g, stops[n - 1].b);
+}
+
+// Accent colour for the condition label
+uint16_t weatherAccent(int code, bool isDay) {
+  if (code <= 1)  return isDay ? panelColor(255, 210, 0) : panelColor(170, 170, 255);
+  if (code == 2)  return isDay ? panelColor(255, 230, 140) : panelColor(190, 190, 255);
+  if (code == 3)  return panelColor(170, 200, 255);
+  if (code == 45 || code == 48) return panelColor(190, 160, 230);
+  if ((code >= 71 && code <= 77) || code == 85 || code == 86) return panelColor(200, 245, 255);
+  if (code >= 95) return panelColor(230, 110, 255);
+  if (code >= 51) return panelColor(0, 170, 255);
+  return panelColor(200, 200, 200);
+}
+
+uint16_t humidityColor(int h) {
+  if (h < 30) return panelColor(255, 140, 0);   // dry
+  if (h < 60) return panelColor(0, 230, 100);   // comfortable
+  if (h < 80) return panelColor(0, 200, 255);   // humid
+  return panelColor(60, 100, 255);              // very humid
+}
+
+// ---- Icon parts ----
+// Cloud about 14x10 px with top-left at (ox, oy), with a shaded underside
+void drawCloudShape(int ox, int oy, uint16_t c) {
+  dma_display->fillCircle(ox + 4, oy + 5, 3, c);
+  dma_display->fillCircle(ox + 9, oy + 4, 4, c);
+  dma_display->fillRect(ox + 1, oy + 5, 13, 4, c);
+}
+
+void drawCloud(int ox, int oy, bool stormy) {
+  uint16_t shade = stormy ? panelColor(60, 60, 110)   : panelColor(80, 110, 170);
+  uint16_t light = stormy ? panelColor(140, 140, 170) : panelColor(235, 235, 245);
+  drawCloudShape(ox, oy + 1, shade);
+  drawCloudShape(ox, oy, light);
+  // highlight on top of the big bump
+  dma_display->drawPixel(ox + 8, oy + 1, stormy ? panelColor(190, 190, 210) : myWHITE);
+  dma_display->drawPixel(ox + 9, oy + 1, stormy ? panelColor(190, 190, 210) : myWHITE);
+}
+
+void drawSun(int cx, int cy, int r) {
+  uint16_t orange = panelColor(255, 100, 0);
+  uint16_t yellow = panelColor(255, 210, 0);
+  uint16_t core   = panelColor(255, 250, 150);
+
+  // Rays, alternating orange and yellow
+  int d = r + 2;
+  int e = (d * 7) / 10 + 1;
+  dma_display->drawLine(cx, cy - d - 1, cx, cy - d, yellow);
+  dma_display->drawLine(cx, cy + d, cx, cy + d + 1, yellow);
+  dma_display->drawLine(cx - d - 1, cy, cx - d, cy, yellow);
+  dma_display->drawLine(cx + d, cy, cx + d + 1, cy, yellow);
+  dma_display->drawPixel(cx - e, cy - e, orange);
+  dma_display->drawPixel(cx + e, cy - e, orange);
+  dma_display->drawPixel(cx - e, cy + e, orange);
+  dma_display->drawPixel(cx + e, cy + e, orange);
+
+  // Disc: orange rim, yellow body, pale core
+  dma_display->fillCircle(cx, cy, r, orange);
+  dma_display->fillCircle(cx, cy, r - 1, yellow);
+  if (r >= 3) dma_display->fillCircle(cx - 1, cy - 1, r - 3, core);
+}
+
+void drawMoon(int cx, int cy, int r, bool stars) {
+  dma_display->fillCircle(cx, cy, r, panelColor(255, 240, 160));
+  dma_display->fillCircle(cx + 3, cy - 2, r - 1, myBLACK);
+  if (stars) {
+    dma_display->drawPixel(13, 2, myWHITE);
+    dma_display->drawPixel(11, 9, panelColor(120, 200, 255));
+    dma_display->drawPixel(14, 13, panelColor(255, 200, 120));
+  }
+}
+
+void drawSnowflake(int x, int y, uint16_t c) {
+  dma_display->drawPixel(x, y, c);
+  dma_display->drawPixel(x - 1, y, c);
+  dma_display->drawPixel(x + 1, y, c);
+  dma_display->drawPixel(x, y - 1, c);
+  dma_display->drawPixel(x, y + 1, c);
+}
+
+// 16x16 weather icon with top-left at (0, 0)
+void drawWeatherIcon(int code, bool isDay) {
+  if (code == 0 || code == 1) {
+    if (isDay) drawSun(7, 7, 4);
+    else       drawMoon(6, 7, 5, true);
+
+  } else if (code == 2) {
+    if (isDay) drawSun(5, 5, 3);
+    else       drawMoon(5, 5, 4, false);
+    drawCloud(2, 6, false);
+
+  } else if (code == 3) {
+    drawCloud(1, 3, false);
+
+  } else if (code == 45 || code == 48) {
+    uint16_t c1 = panelColor(150, 140, 210);
+    uint16_t c2 = panelColor(210, 200, 240);
+    dma_display->drawLine(1, 3, 12, 3, c1);
+    dma_display->drawLine(3, 6, 14, 6, c2);
+    dma_display->drawLine(0, 9, 11, 9, c1);
+    dma_display->drawLine(4, 12, 15, 12, c2);
+
+  } else if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
+    drawCloud(1, 0, false);
+    uint16_t white = myWHITE;
+    uint16_t ice   = panelColor(120, 220, 255);
+    drawSnowflake(3, 12, white);
+    drawSnowflake(8, 14, ice);
+    drawSnowflake(13, 12, white);
+
+  } else if (code >= 95) {
+    drawCloud(1, 0, true);
+    uint16_t yellow = panelColor(255, 230, 0);
+    uint16_t orange = panelColor(255, 110, 0);
+    dma_display->drawLine(9, 10, 6, 13, yellow);
+    dma_display->drawLine(6, 13, 10, 13, yellow);
+    dma_display->drawLine(10, 13, 8, 15, orange);
+    // a few rain drops either side
+    dma_display->drawPixel(3, 12, panelColor(0, 170, 255));
+    dma_display->drawPixel(13, 11, panelColor(0, 170, 255));
+
+  } else if (code >= 51) {  // drizzle / rain / showers
+    bool showers = (code >= 80);
+    if (showers && isDay) drawSun(11, 3, 2);
+    drawCloud(1, 0, code >= 63);
+    bool heavy = (code >= 61);
+    uint16_t cyan = panelColor(0, 220, 255);
+    uint16_t blue = panelColor(0, 90, 255);
+    int i = 0;
+    for (int x = 3; x <= 12; x += 3, i++) {
+      dma_display->drawLine(x, 11, x - 1, heavy ? 14 : 12, (i % 2) ? blue : cyan);
+    }
+
+  } else {
+    drawTextOnDisplay(4, 4, "?", 1, panelColor(200, 200, 200));
+  }
+}
+
+void drawWeatherScreen() {
+  if (!weather.valid) {
+    drawRainbowText(2, 8, "Weather", 0, 45);
+    drawTextOnDisplay(2, 18, "loading..", 1, panelColor(110, 110, 140));
+    return;
+  }
+
+  drawWeatherIcon(weather.code, weather.isDay);
+
+  // Temperature: size 2 (12px per char) with a drop shadow and a degree ring
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%d", (int)lroundf(weather.temperature));
+  uint16_t tc = temperatureColor(weather.temperature);
+  uint16_t shadow = panelColor(40, 40, 80);
+  int tx = 20;
+  int degX = tx + strlen(buf) * 12;
+  drawTextOnDisplay(tx + 1, 2, buf, 2, shadow);
+  dma_display->drawCircle(degX + 1, 3, 1, shadow);
+  drawTextOnDisplay(tx, 1, buf, 2, tc);
+  dma_display->drawCircle(degX, 2, 1, tc);
+
+  // Condition, coloured by weather type
+  drawTextOnDisplay(1, 16, weatherLabel(weather.code), 1, weatherAccent(weather.code, weather.isDay));
+
+  // Humidity: dim label, coloured value, and a gradient bar
+  drawTextOnDisplay(1, 24, "Hum", 1, panelColor(120, 120, 150));
+  snprintf(buf, sizeof(buf), "%d%%", weather.humidity);
+  drawTextOnDisplay(25, 24, buf, 1, humidityColor(weather.humidity));
+
+  const int barX = 50, barY = 26, barW = 13, barH = 4;
+  dma_display->drawRect(barX - 1, barY - 1, barW + 2, barH + 2, panelColor(40, 40, 70));
+  int fill = (constrain(weather.humidity, 0, 100) * barW + 50) / 100;
+  for (int i = 0; i < fill; i++) {
+    uint16_t c = lerpColor(0, 230, 255, 60, 60, 255, (float)i / (barW - 1));
+    dma_display->drawLine(barX + i, barY, barX + i, barY + barH - 1, c);
+  }
+
+  // Stale mark (top-right): data older than WEATHER_STALE_INTERVAL_MS
+  if (isWeatherStale) {
+    dma_display->fillRect(61, 0, 3, 3, myRED);
+  }
+}
+
+// --------------------------------------------------
 // HELPERS
 // --------------------------------------------------
 bool validScreen(int s) {
@@ -292,6 +654,12 @@ ObjectType parseType(const char* typeStr) {
 
 void renderCurrentScreen() {
   displayClear();
+
+  // The weather screen is drawn from live data rather than stored objects.
+  if (currentScreen == WEATHER_SCREEN) {
+    drawWeatherScreen();
+    return;
+  }
 
   for (int i = 0; i < MAX_OBJECTS; i++) {
     DrawingObject &obj = screens[currentScreen][i];
@@ -704,7 +1072,7 @@ void handleResetStorage() {
 void toNextScreen() {
   int screen = (currentScreen + 1) % NUM_SCREENS;
 
-  while (not screens[screen][0].used and screen != currentScreen) {
+  while (not screens[screen][0].used and screen != WEATHER_SCREEN and screen != currentScreen) {
     screen = (screen + 1) % NUM_SCREENS;
   }
 
@@ -839,6 +1207,8 @@ void loop() {
       renderRequested = true;
     }
   }
+
+  handleWeatherUpdate();
 
   if (renderRequested) {
     renderRequested = false;
