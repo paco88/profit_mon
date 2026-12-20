@@ -25,6 +25,20 @@ Examples of sending commands from python and shell scripts can be found in `scri
 
 The profit monitor chart driver are `scripts/profit_mon.py` and .scripts/profit_mon.sh`.  It queries database and convert into chart command and send to ESP32.
 
+### Traditional Chinese text
+Text objects accept UTF-8, e.g. `"text":"今日盈虧"` (see `scripts/examples/chinese.sh`).  Chinese characters are drawn from 12px, 16px and 24px bitmap fonts compiled into the firmware (`src/profit_mon/CJKFont.h`) covering Big5 full-width punctuation and the 5401 commonly used Traditional Chinese characters.  Characters not in the font are shown as `?`.  The text field holds 63 bytes, i.e. up to 21 Chinese characters.
+
+The `size` field of a text object means:
+
+| `size` | Meaning | Chinese | ASCII |
+|---|---|---|---|
+| 1-7 | scale factor (as before) | 12px font x size | 6x8 font x size |
+| 8 and above | line height in pixels | 12, 16, 24 → native font; 32 → 16px x2, 48 → 24px x2; otherwise the largest font that fits | 6x8 font x (size / 8), vertically centred |
+
+**The fonts take about 730KB of flash, so the sketch no longer fits the default partition.**  In the Arduino IDE choose *Tools → Partition Scheme → Huge APP (3MB No OTA)* before uploading (the sketch then uses about 55%).  Saved screens survive the switch because the NVS partition is at the same address in both schemes.
+
+The fonts are generated from AR PL UMing TW (`fonts-arphic-uming` package) by `scripts/make_cjk_font.py`.  Re-run it to change the built-in sizes (`--sizes 12 16 24`) or add characters (`--extra "峯"`).
+
 ### Case
 The case is designed using FreeCAD and 3D printed.  Files are put under the `case` directory.
 
