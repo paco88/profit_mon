@@ -23,7 +23,7 @@ MAX_SCALE = 5  # Number of scales is MAX_SCALE + 1
 dot_radius = 2
 dot_colour_1 = (90, 90, 90)
 dot_colour_2 = (64, 64, 128)
-screen = 7
+screen = 9
 ESP32_IP = "192.168.1.228"
 BASE_URL = f"http://{ESP32_IP}"
 
@@ -34,10 +34,10 @@ class TimeFrame(IntEnum):
 	YEAR = 3
 
 screens = {
-	TimeFrame.DAY: 4,
-	TimeFrame.WEEK: 5,
-	TimeFrame.MONTH: 6,
-	TimeFrame.YEAR: 7,
+	TimeFrame.DAY: 6,
+	TimeFrame.WEEK: 7,
+	TimeFrame.MONTH: 8,
+	TimeFrame.YEAR: 9,
 }
 
 # TimeFrame -> count

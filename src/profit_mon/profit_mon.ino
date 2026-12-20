@@ -43,7 +43,7 @@ Preferences prefs;
 // --------------------------------------------------
 // APP CONFIG
 // --------------------------------------------------
-const int NUM_SCREENS = 8;
+const int NUM_SCREENS = 10;
 const int MAX_OBJECTS = 10;
 
 volatile int currentScreen = 0;
